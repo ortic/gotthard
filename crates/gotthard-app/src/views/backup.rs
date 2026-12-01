@@ -264,7 +264,7 @@ impl App {
                 })
             });
         } else if remove {
-            self.confirm = Some(Confirm {
+            self.ask(Confirm {
                 title: format!("Remove “{}”?", backup.name),
                 text: "Gotthard forgets this backup. The files of both folders stay as they are."
                     .into(),

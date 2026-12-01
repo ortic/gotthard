@@ -177,11 +177,10 @@ impl App {
             });
         if let Some(index) = rename {
             let files = groups[index].files.iter().map(|f| f.path.clone()).collect();
-            self.rename.load(files);
-            if self.rename.rules.is_empty() {
-                self.rename.rules.push(Rule::Tidy);
-            }
-            self.view = View::Rename;
+            self.open_later(View::Rename, move |app| {
+                app.rename.load(files);
+                app.rename.rules.push(Rule::Tidy);
+            });
         }
     }
 }

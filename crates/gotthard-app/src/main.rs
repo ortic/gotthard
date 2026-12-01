@@ -8,6 +8,7 @@ mod app;
 mod icons;
 #[cfg(test)]
 mod screenshots;
+mod tabs;
 mod theme;
 mod views;
 mod widgets;

@@ -32,6 +32,12 @@ impl RenameView {
         self.dirty = true;
     }
 
+    /// Reads the last rename from disk again when the view shows next:
+    /// another tab may have renamed since.
+    pub fn reread_journal(&mut self) {
+        self.journal_read = false;
+    }
+
     pub fn previews(&mut self) -> &[Preview] {
         if self.dirty || self.shown != self.rules {
             self.previews = rename::preview(&self.files, &self.rules);

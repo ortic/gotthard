@@ -127,7 +127,7 @@ impl App {
                 .clicked()
                 {
                     let root = root.clone();
-                    self.confirm = Some(Confirm {
+                    self.ask(Confirm {
                         title: "Clean up safety copies?".into(),
                         text: format!(
                             "The safety copies of runs more than {days} days ago are deleted for good."
@@ -242,7 +242,7 @@ impl App {
             self.vault.reload();
         }
         if let Some(session) = delete {
-            self.confirm = Some(Confirm {
+            self.ask(Confirm {
                 title: "Delete these safety copies?".into(),
                 text: format!("The safety copies of the run {session} are deleted for good."),
                 action: "Delete them".into(),

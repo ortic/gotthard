@@ -305,7 +305,7 @@ impl App {
                 Removal::RecycleBin => "They go to the Recycle Bin.",
                 Removal::Permanent => "They are deleted for good.",
             };
-            self.confirm = Some(Confirm {
+            self.ask(Confirm {
                 title: format!("Remove {}?", widgets::count(marked, "duplicate")),
                 text: format!("One copy of every file stays. {where_to}"),
                 action: "Remove them".into(),

@@ -604,13 +604,19 @@ impl App {
                 .on_hover_text("Delete")
                 .clicked();
             ui.separator();
-            if widgets::button(ui, !busy, Icon::Duplicates, "Find duplicates here").clicked() {
-                self.dupes.folders = vec![here.clone()];
-                self.view = View::Duplicates;
+            if widgets::button(ui, !busy, Icon::Duplicates, "Find duplicates here")
+                .on_hover_text("In a new tab")
+                .clicked()
+            {
+                let here = here.clone();
+                self.open_later(View::Duplicates, move |app| app.dupes.folders = vec![here]);
             }
-            if widgets::button(ui, !busy, Icon::Similar, "Find similar names here").clicked() {
-                self.similar.folders = vec![here.clone()];
-                self.view = View::Similar;
+            if widgets::button(ui, !busy, Icon::Similar, "Find similar names here")
+                .on_hover_text("In a new tab")
+                .clicked()
+            {
+                let here = here.clone();
+                self.open_later(View::Similar, move |app| app.similar.folders = vec![here]);
             }
             if widgets::icon_button(ui, true, Icon::Refresh, "Read both folders again").clicked() {
                 self.browse.refresh();
@@ -711,8 +717,7 @@ impl App {
                 self.browse.renaming = Some((one.clone(), name));
             } else {
                 let files = selection.iter().filter(|p| p.is_file()).cloned().collect();
-                self.rename.load(files);
-                self.view = View::Rename;
+                self.open_later(View::Rename, move |app| app.rename.load(files));
             }
         }
         if wanted.new_folder {
@@ -740,7 +745,7 @@ impl App {
                 }
                 _ => "They go to the Recycle Bin.",
             };
-            self.confirm = Some(Confirm {
+            self.ask(Confirm {
                 title: format!("Delete {} items?", selection.len()),
                 text: where_to.into(),
                 action: "Delete".into(),

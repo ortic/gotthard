@@ -59,6 +59,12 @@ tidy up copy markers, change the extension. Every new name is shown first,
 with what stands in its way (a name Windows refuses, two files getting one
 name, a name that's taken). The last rename can be undone.
 
+**Tabs** — keep several things open, also several of the same tool: two
+comparisons, two Browse windows, a search next to a rename. A click at the
+left goes to the tool's tab used last; Ctrl+click or its + opens a new one.
+Ctrl+T, Ctrl+W and Ctrl+Tab work as in a browser. One operation runs at a
+time; its result goes to the tab that started it.
+
 ## Safe by construction
 
 - **Copies are verified**: a copy is written beside its target, read back

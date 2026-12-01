@@ -1,4 +1,4 @@
-//! The window: navigation at the left, the chosen view beside it, the
+//! The window: navigation at the left, the open tabs beside it, the
 //! running operation at the bottom.
 
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use gotthard_core::Progress;
 use gotthard_core::fsx::format_bytes;
 
 use crate::icons::Icon;
+use crate::tabs::{TabId, Tabs};
 use crate::theme::bold;
 use crate::views::{backup, browse, dupes, merge, rename, similar, sync, vault};
 use crate::{theme, widgets};
@@ -62,10 +63,12 @@ impl View {
 pub type Apply = Box<dyn FnOnce(&mut App) + Send>;
 
 /// The one long operation that runs; file operations don't run side by
-/// side.
+/// side, not even in different tabs.
 pub struct Task {
     pub title: String,
     pub progress: Arc<Progress>,
+    /// The tab it was started from, which gets its result.
+    pub tab: Option<TabId>,
     result: Receiver<Apply>,
 }
 
@@ -91,10 +94,14 @@ pub struct App {
     pub settings: Settings,
     /// The settings file couldn't be read: nothing is saved over it.
     settings_broken: bool,
-    pub view: View,
+    pub tabs: Tabs,
     pub task: Option<Task>,
+    /// The shown tab's notice.
     pub notice: Option<(Level, String)>,
     pub confirm: Option<Confirm>,
+    /// The tab that asked the question.
+    pub confirm_tab: Option<TabId>,
+    // The state of the tab that is shown, of each view; see `tabs`.
     pub sync: sync::SyncView,
     pub backup: backup::BackupView,
     pub vault: vault::VaultView,
@@ -123,12 +130,13 @@ impl App {
         let mut app = Self {
             exclude_text: settings.exclude.join("\n"),
             settings_broken: problem.is_some(),
-            notice: problem.map(|text| (Level::Error, text)),
+            notice: None,
             paths,
             settings,
-            view: View::Sync,
+            tabs: Tabs::default(),
             task: None,
             confirm: None,
+            confirm_tab: None,
             sync: Default::default(),
             backup: Default::default(),
             vault: Default::default(),
@@ -139,7 +147,21 @@ impl App {
             rename: Default::default(),
         };
         app.apply_theme(&cc.egui_ctx);
+        app.open(View::Sync);
+        app.notice = problem.map(|text| (Level::Error, text));
         app
+    }
+
+    /// The tool of the tab that is shown.
+    pub fn view(&self) -> Option<View> {
+        self.tabs.active_view()
+    }
+
+    /// Asks before something that can't be taken back; the answer goes to
+    /// the tab that is shown now.
+    pub fn ask(&mut self, confirm: Confirm) {
+        self.confirm = Some(confirm);
+        self.confirm_tab = self.tabs.active;
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
@@ -194,6 +216,7 @@ impl App {
         self.task = Some(Task {
             title: title.to_owned(),
             progress,
+            tab: self.tabs.active,
             result: rx,
         });
     }
@@ -202,16 +225,19 @@ impl App {
         let Some(task) = &self.task else { return };
         match task.result.try_recv() {
             Ok(apply) => {
+                let tab = task.tab;
                 self.task = None;
-                apply(self);
+                self.with_tab(tab, |app| apply(app));
             }
             Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
             Err(TryRecvError::Disconnected) => {
-                let title = task.title.clone();
+                let (title, tab) = (task.title.clone(), task.tab);
                 self.task = None;
-                self.error(format!(
-                    "{title} stopped unexpectedly. The log has the details."
-                ));
+                self.with_tab(tab, |app| {
+                    app.error(format!(
+                        "{title} stopped unexpectedly. The log has the details."
+                    ))
+                });
             }
         }
     }
@@ -257,10 +283,21 @@ impl App {
         });
     }
 
+    /// A tool: a click shows its tab used last (or opens one), Ctrl+click,
+    /// a middle click or its + opens a new one.
     fn nav_entry(&mut self, ui: &mut Ui, view: View) {
-        let selected = self.view == view;
+        let selected = self.view() == Some(view);
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+        let plus_rect = egui::Rect::from_center_size(
+            rect.right_center() - egui::vec2(18.0, 0.0),
+            egui::vec2(22.0, 22.0),
+        );
+        let plus = (view != View::Settings).then(|| {
+            ui.interact(plus_rect, response.id.with("new tab"), egui::Sense::click())
+                .on_hover_text(format!("New {} tab (Ctrl+click)", view.title()))
+        });
+        let plus_hovered = plus.as_ref().is_some_and(|p| p.hovered());
         response.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::WidgetType::SelectableLabel,
@@ -278,8 +315,17 @@ impl App {
                 rect.left_center() + egui::vec2(3.0, 9.0),
             );
             painter.rect_filled(bar, 2.0, theme::ACCENT);
-        } else if response.hovered() {
+        } else if response.hovered() || plus_hovered {
             painter.rect_filled(rect, 7.0, theme::hover(visuals));
+        }
+        if plus.is_some() && (response.hovered() || plus_hovered) {
+            if plus_hovered {
+                painter.rect_filled(plus_rect, 5.0, theme::hover(visuals));
+            }
+            Icon::Plus.image(14.0, visuals.weak_text_color()).paint_at(
+                ui,
+                egui::Rect::from_center_size(plus_rect.center(), egui::vec2(14.0, 14.0)),
+            );
         }
         let color = if selected {
             theme::ACCENT
@@ -303,8 +349,13 @@ impl App {
             egui::FontId::new(14.5, family),
             ui.visuals().text_color(),
         );
-        if response.clicked() {
-            self.view = view;
+        let new_tab = plus.is_some_and(|p| p.clicked())
+            || response.middle_clicked()
+            || (response.clicked() && ui.input(|i| i.modifiers.command));
+        if new_tab {
+            self.open(view);
+        } else if response.clicked() {
+            self.show(view);
         }
     }
 
@@ -327,6 +378,7 @@ impl App {
             return;
         };
         let snapshot = task.progress.snapshot();
+        let mut show = None;
         ui.horizontal(|ui| {
             let phase = if snapshot.phase.is_empty() {
                 task.title.clone()
@@ -338,6 +390,15 @@ impl App {
             let cancelled = task.progress.cancelled();
             if widgets::button(ui, !cancelled, Icon::Close, "Cancel").clicked() {
                 task.progress.cancel();
+            }
+            if let Some(tab) = task.tab
+                && self.tabs.active != Some(tab)
+                && ui
+                    .link(format!("in {}", self.tab_title(tab)))
+                    .on_hover_text("Show its tab")
+                    .clicked()
+            {
+                show = Some(tab);
             }
             let mut bar = match snapshot.fraction() {
                 Some(fraction) => egui::ProgressBar::new(fraction).show_percentage(),
@@ -367,6 +428,9 @@ impl App {
             detail.push(snapshot.current);
             ui.add(egui::Label::new(RichText::new(detail.join("  ·  ")).weak()).truncate());
         });
+        if let Some(tab) = show {
+            self.activate(tab);
+        }
     }
 
     fn notice_ui(&mut self, ui: &mut Ui) {
@@ -423,8 +487,9 @@ impl App {
         }
         if let Some(run) = choice {
             let confirm = self.confirm.take().expect("checked above");
+            let tab = self.confirm_tab.take();
             if run {
-                (confirm.run)(self, ctx);
+                self.with_tab(tab, |app| (confirm.run)(app, ctx));
             }
         }
     }
@@ -519,6 +584,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_task(&ctx);
+        self.tab_keys(&ctx);
 
         let nav = egui::Frame::new()
             .fill(theme::base(ui.visuals()))
@@ -535,11 +601,33 @@ impl eframe::App for App {
             .frame(frame)
             .show(ui, |ui| self.status(ui));
         let frame = egui::Frame::new()
+            .fill(theme::base(ui.visuals()))
+            .inner_margin(egui::Margin {
+                left: 0,
+                right: 8,
+                top: 6,
+                bottom: 0,
+            });
+        egui::Panel::top("tabs")
+            .frame(frame)
+            .show_separator_line(false)
+            .show(ui, |ui| self.tab_bar(ui));
+        let frame = egui::Frame::new()
             .fill(ui.visuals().panel_fill)
             .inner_margin(egui::Margin::symmetric(22, 18));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             self.notice_ui(ui);
-            match self.view {
+            let Some(view) = self.view() else {
+                widgets::empty(
+                    ui,
+                    Icon::Panes,
+                    "Nothing open",
+                    "Choose a tool at the left. Ctrl+click or its + opens it in a new tab, \
+                     so you can keep several open.",
+                );
+                return;
+            };
+            match view {
                 View::Sync => self.sync_ui(ui),
                 View::Backup => self.backup_ui(ui),
                 View::Vault => self.vault_ui(ui),
@@ -553,6 +641,7 @@ impl eframe::App for App {
                 }
             }
         });
+        self.open_pending();
         self.confirm_ui(&ctx);
     }
 }

@@ -409,7 +409,7 @@ impl App {
         }
         if remove {
             let name = before.name.clone();
-            self.confirm = Some(Confirm {
+            self.ask(Confirm {
                 title: format!("Remove “{name}”?"),
                 text: "Gotthard forgets this pair. The files of both folders stay as they are."
                     .into(),

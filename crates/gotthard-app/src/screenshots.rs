@@ -189,8 +189,9 @@ impl Scene {
         self.harness.run_steps(2);
     }
 
+    /// Shows the tool's tab, as a click at the left does.
     fn go(&mut self, view: View) {
-        self.harness.state_mut().view = view;
+        self.harness.state_mut().show(view);
         self.harness.run_steps(2);
     }
 }
@@ -332,7 +333,7 @@ fn the_file_tools() {
     s.save("09-similar-light");
 
     s.click("Rename these…");
-    assert_eq!(s.harness.state().view, View::Rename);
+    assert_eq!(s.harness.state().view(), Some(View::Rename));
     s.edit(|app| {
         use gotthard_core::rename::{Place, Rule};
         app.rename.rules = vec![
@@ -383,4 +384,65 @@ fn the_file_tools() {
     s.save("12-browse-light");
     s.go(View::Settings);
     s.save("13-settings-light");
+}
+
+#[test]
+fn tabs_keep_their_own_state() {
+    let mut s = scene(true);
+    let pc = s.path("pc/Pictures");
+    write(&pc, "Unsorted/matterhorn.jpg", "matterhorn", 80);
+
+    // A search in one tab finishes while another tab of the tool is shown.
+    s.go(View::Duplicates);
+    let first = s.harness.state().tabs.active.unwrap();
+    s.edit(|app| {
+        app.dupes.folders = vec![pc.clone()];
+        app.dupes.min_kb = 0;
+    });
+    // One frame: the search starts, and its result can't have come in yet.
+    s.harness.get_by_label("Search").click();
+    s.harness.step();
+    assert!(s.harness.state().busy());
+    s.harness.state_mut().open(View::Duplicates);
+    let second = s.harness.state().tabs.active.unwrap();
+    assert_ne!(first, second);
+    s.wait();
+    assert_eq!(s.harness.state().tabs.active, Some(second));
+    assert!(s.harness.state().dupes.result.is_none());
+    assert!(s.harness.state().dupes.folders.is_empty());
+
+    // A click at the left goes back to the tab used last of the tool.
+    s.go(View::Sync);
+    s.go(View::Duplicates);
+    assert_eq!(s.harness.state().tabs.active, Some(second));
+    s.harness.state_mut().activate(first);
+    s.harness.run_steps(2);
+    let groups = s
+        .harness
+        .state()
+        .dupes
+        .result
+        .as_ref()
+        .unwrap()
+        .groups
+        .len();
+    assert_eq!(groups, 1);
+    s.save("14-tabs-dark");
+
+    // Browse hands a folder to a new tab; the Browse tab stays as it was.
+    s.go(View::Browse);
+    let browse = s.harness.state().tabs.active.unwrap();
+    s.edit(|app| app.browse.panes[0].dir = pc.clone());
+    s.click("Find similar names here");
+    assert_eq!(s.harness.state().view(), Some(View::Similar));
+    assert_eq!(s.harness.state().similar.folders, vec![pc.clone()]);
+    assert_eq!(s.harness.state().tabs.list.len(), 5);
+
+    // Closing the shown tab goes back to the one used before it.
+    let similar = s.harness.state().tabs.active.unwrap();
+    s.harness.state_mut().close(similar);
+    s.harness.run_steps(2);
+    assert_eq!(s.harness.state().tabs.active, Some(browse));
+    assert_eq!(s.harness.state().browse.panes[0].dir, pc);
+    assert_eq!(s.harness.state().tab_title(browse), "Browse · Pictures");
 }
