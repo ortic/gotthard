@@ -177,26 +177,30 @@ pub fn find(roots: &[PathBuf], options: &DupeOptions, progress: &Progress) -> Re
             .files
             .push(c.file);
     }
+    // Hard links are one file under several names: deleting one frees
+    // nothing. A step of its own: it opens every file once more.
+    let groups: Vec<DupeGroup> = groups.into_values().collect();
+    let files = groups.iter().map(|g| g.files.len() as u64).sum();
+    progress.phase("Leaving out hard links", files, 0);
     result.groups = groups
-        .into_values()
+        .into_par_iter()
         .filter_map(|mut group| {
-            // Hard links are one file under several names: deleting one
-            // frees nothing.
-            let mut handles: Vec<same_file::Handle> = Vec::new();
+            if progress.cancelled() {
+                return None;
+            }
+            let mut handles: HashSet<same_file::Handle> = HashSet::new();
             group.files.retain(|file| {
-                let Ok(handle) = same_file::Handle::from_path(&file.path) else {
-                    return true;
-                };
-                if handles.contains(&handle) {
-                    return false;
+                progress.item();
+                match same_file::Handle::from_path(&file.path) {
+                    Ok(handle) => handles.insert(handle),
+                    Err(_) => true,
                 }
-                handles.push(handle);
-                true
             });
             group.files.sort_by(|a, b| a.path.cmp(&b.path));
             (group.files.len() > 1).then_some(group)
         })
         .collect();
+    progress.check()?;
     result.groups.sort_by(|a, b| {
         b.wasted()
             .cmp(&a.wasted())
