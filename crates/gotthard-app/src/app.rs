@@ -522,6 +522,22 @@ impl App {
             ] {
                 ui.radio_value(&mut self.settings.removal, value, text);
             }
+            let warning = match self.settings.removal {
+                Removal::Vault => None,
+                Removal::RecycleBin => Some(
+                    "What a synchronization replaces or deletes can then only be found in the \
+                     Recycle Bin, and only on this computer's own disks: files removed from an \
+                     external disk or a network drive are often deleted for good.",
+                ),
+                Removal::Permanent => Some(
+                    "A mistake can then no longer be undone: a file deleted on one side is \
+                     deleted for good on the other at the next synchronization.",
+                ),
+            };
+            if let Some(warning) = warning {
+                ui.add_space(4.0);
+                widgets::notice(ui, Icon::Alert, theme::WARN, warning);
+            }
             ui.horizontal(|ui| {
                 ui.label("Safety copies may be cleaned up after");
                 ui.add(

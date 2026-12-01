@@ -203,32 +203,50 @@ fn clear_readonly(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
 }
 
 /// Renames, or copies and deletes where renaming can't be done (another
-/// volume).
+/// volume, a file in use).
 pub fn move_path(from: &Path, to: &Path) -> Result<()> {
     if fs::rename(from, to).is_ok() {
         return Ok(());
     }
-    let meta = fs::symlink_metadata(from)?;
-    if meta.is_dir() {
-        copy_dir_plain(from, to)?;
-        fs::remove_dir_all(from)?;
-    } else {
-        fs::copy(from, to)?;
-        delete(from)?;
-    }
-    Ok(())
+    move_by_copy(from, to)
 }
 
-fn copy_dir_plain(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir_all(to)?;
+/// Moves by copying: every file is read back and compared with its
+/// original, and the original is deleted only when the whole copy is
+/// verified. A copy that fails is removed again; the original stays.
+fn move_by_copy(from: &Path, to: &Path) -> Result<()> {
+    let meta =
+        fs::symlink_metadata(from).with_context(|| format!("can't move {}", from.display()))?;
+    if fs::symlink_metadata(to).is_ok() {
+        bail!("can't move {}: {} exists", from.display(), to.display());
+    }
+    if let Err(e) = copy_verified(from, to, meta.is_dir()) {
+        let _ = if meta.is_dir() {
+            fs::remove_dir_all(to)
+        } else {
+            fs::remove_file(to)
+        };
+        return Err(e.context(format!("can't move {}", from.display())));
+    }
+    delete(from)
+}
+
+fn copy_verified(from: &Path, to: &Path, is_dir: bool) -> Result<()> {
+    if !is_dir {
+        fs::copy(from, to).with_context(|| format!("can't write {}", to.display()))?;
+        if hash_file(from, None)? != hash_file(to, None)? {
+            bail!(
+                "the copy of {} doesn't match the original (verification failed)",
+                from.display()
+            );
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(to).with_context(|| format!("can't create {}", to.display()))?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir_plain(&entry.path(), &target)?;
-        } else {
-            fs::copy(entry.path(), &target)?;
-        }
+        let is_dir = entry.file_type()?.is_dir();
+        copy_verified(&entry.path(), &to.join(entry.file_name()), is_dir)?;
     }
     Ok(())
 }
@@ -444,6 +462,36 @@ mod tests {
         assert!(crate::is_cancelled(&result.unwrap_err()));
         assert_eq!(fs::read_to_string(&target).unwrap(), "old");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_move_by_copy_deletes_the_original_only_after_a_whole_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        fs::create_dir_all(from.join("sub")).unwrap();
+        fs::write(from.join("a.txt"), "a").unwrap();
+        fs::write(from.join("sub/b.txt"), "b").unwrap();
+        let to = dir.path().join("to");
+        move_by_copy(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(fs::read_to_string(to.join("a.txt")).unwrap(), "a");
+        assert_eq!(fs::read_to_string(to.join("sub/b.txt")).unwrap(), "b");
+
+        // Something in the way: nothing moves, nothing is lost.
+        let file = dir.path().join("c.txt");
+        fs::write(&file, "c").unwrap();
+        assert!(move_by_copy(&file, &to.join("a.txt")).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "c");
+        assert_eq!(fs::read_to_string(to.join("a.txt")).unwrap(), "a");
+
+        // A copy that fails halfway is removed again; the original stays.
+        let from = dir.path().join("from2");
+        fs::create_dir_all(&from).unwrap();
+        fs::write(from.join("a.txt"), "a").unwrap();
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, "a file where a folder should go").unwrap();
+        assert!(move_by_copy(&from, &blocked.join("to")).is_err());
+        assert_eq!(fs::read_to_string(from.join("a.txt")).unwrap(), "a");
     }
 
     #[test]

@@ -79,7 +79,21 @@ time; its result goes to the tab that started it.
   most of a side asks again.
 - **Files that changed since the comparison are skipped**, not overwritten.
 - A file moved to another folder is deleted only after its copy is verified.
+- **A disk that goes away during a run stops it**; its folder isn't made
+  anew.
 - Links and junctions are left alone.
+
+The tests check these rules on Windows and Linux. One of them
+(`no_run_ever_loses_a_version_of_a_file`) runs 1,200 random synchronizations
+(random edits on both sides, every mode and conflict policy, lost and outdated
+sync states, lines turned around by hand, files changed between the
+comparison and the run) and checks after each one that every version of a
+file that existed before still exists, on a side or in the safety copies.
+
+**Before you start**, keep a backup that doesn't depend on Gotthard (File
+History, or a plain copy on another disk): no program is free of mistakes.
+Leave *Settings → Files that are replaced or deleted go* at the safety
+copies, and begin with *computer → master* (collect), which never deletes.
 
 ## Getting started
 

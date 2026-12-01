@@ -228,6 +228,10 @@
       <p>Create a folder on your external disk, e.g. <code>E:\Master\Photos</code> (it may already hold your files). In Gotthard, add it under <em>Synchronize</em>, click <em>Make it the master</em> and choose this computer's folder. <em>Compare</em>, look at the list, <em>Synchronize</em>. On your other computer, add the same master folder — it's recognized — and that computer's folder.</p>
     </details>
     <details>
+      <summary>Can I trust it with my files?</summary>
+      <p>Every operation keeps what it replaces or deletes, and the tests check that on Windows and Linux, among them one that runs over a thousand random synchronizations and checks that no version of a file ever goes missing. Still, no program is free of mistakes: keep a backup that doesn't depend on Gotthard (File History, or a copy on another disk), leave deleted files going to the safety copies, and start with <em>computer → master</em>, which never deletes.</p>
+    </details>
+    <details>
       <summary>Where do deleted files go?</summary>
       <p>Into the folder's safety copies: a hidden folder <code>.gotthard\versions</code> with one folder per run, holding the files as they were. The <em>Safety copies</em> view restores them and cleans up old ones. If you'd rather use the Recycle Bin, or delete for good, that's a setting.</p>
     </details>

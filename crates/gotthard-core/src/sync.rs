@@ -570,6 +570,21 @@ pub fn execute(
     options: &ExecOptions,
     progress: &Progress,
 ) -> Result<Report> {
+    let reachable = || -> Result<()> {
+        for (side, name) in [
+            (Side::Master, "The master"),
+            (Side::Device, "This computer's folder"),
+        ] {
+            if !plan.root(side).is_dir() {
+                bail!(
+                    "{name} ({}) can't be reached any more; stopped. Compare again.",
+                    plan.root(side).display()
+                );
+            }
+        }
+        Ok(())
+    };
+    reachable()?;
     let summary = plan.summary();
     for (bytes, side, name) in [
         (summary.to_master_bytes, Side::Master, "the master"),
@@ -624,6 +639,7 @@ pub fn execute(
                 continue;
             };
             progress.check()?;
+            reachable()?;
             progress.item();
             let target = path(item, side);
             match fs::create_dir_all(&target) {
@@ -643,6 +659,8 @@ pub fn execute(
         for item in &plan.items {
             let Op::Copy { to } = item.op() else { continue };
             progress.check()?;
+            // A disk pulled out isn't a folder to create anew.
+            reachable()?;
             progress.current(&item.rel);
             progress.item();
             if !unchanged(item) {
@@ -684,6 +702,7 @@ pub fn execute(
                 continue;
             };
             progress.check()?;
+            reachable()?;
             progress.current(&item.rel);
             progress.item();
             if !unchanged(item) {
@@ -1033,5 +1052,343 @@ mod tests {
         assert!(State::load(&file, "m", &p.device).is_some());
         assert!(State::load(&file, "other", &p.device).is_none());
         assert!(State::load(&file, "m", &p.master).is_none());
+    }
+
+    #[test]
+    fn a_lost_or_damaged_state_deletes_nothing() {
+        let mut p = pair();
+        write(&p.master, "a.txt", "a", 9);
+        write(&p.master, "b.txt", "b", 9);
+        p.sync();
+        fs::remove_file(p.device.join("a.txt")).unwrap();
+        write(&p.device, "b.txt", "b changed", 1);
+
+        let file = p.master.with_file_name("state.json");
+        fs::write(&file, "{\"master_id\": \"m\", \"entr").unwrap();
+        assert!(State::load(&file, "m", &p.device).is_none());
+        assert!(State::load(&p.master.join("missing.json"), "m", &p.device).is_none());
+
+        // Without a state nothing tells a deletion from a new file: the
+        // missing file comes back, the different one is the user's call.
+        let plan = compare(&p.master, &p.device, None, &p.options, &Progress::default()).unwrap();
+        let summary = plan.summary();
+        assert_eq!((summary.delete_master, summary.delete_device), (0, 0));
+        assert_eq!(
+            actions(&plan),
+            [
+                ("a.txt", Op::Copy { to: Side::Device }, Why::OnlyMaster),
+                ("b.txt", Op::None, Why::Differs),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_old_state_loses_nothing() {
+        let mut p = pair();
+        write(&p.master, "a.txt", "a", 9);
+        p.sync();
+        let old = p.state.clone();
+        write(&p.device, "new.txt", "new", 5);
+        p.sync();
+        fs::remove_file(p.device.join("new.txt")).unwrap();
+        write(&p.master, "a.txt", "a changed", 1);
+
+        // A state from before new.txt: it looks new on the master and comes
+        // back instead of being deleted there.
+        p.state = old;
+        let report = p.sync();
+        assert!(report.clean(), "{report:?}");
+        assert_eq!(read(&p.device, "new.txt").as_deref(), Some("new"));
+        assert_eq!(read(&p.device, "a.txt").as_deref(), Some("a changed"));
+    }
+
+    #[test]
+    fn a_disk_gone_during_the_run_stops_it() {
+        let mut p = pair();
+        write(&p.master, "a.txt", "a", 9);
+        write(&p.device, "b.txt", "b", 9);
+        let plan = p.compare();
+        fs::remove_dir_all(&p.device).unwrap();
+        let error = execute(
+            &plan,
+            &mut p.state,
+            &ExecOptions::default(),
+            &Progress::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("can't be reached"),
+            "{error:#}"
+        );
+        // The missing folder isn't made anew, the master is untouched.
+        assert!(!p.device.exists());
+        assert_eq!(read(&p.master, "a.txt").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_read_only_file_is_replaced_and_kept() {
+        let mut p = pair();
+        write(&p.master, "a.txt", "a", 9);
+        p.sync();
+        let file = p.device.join("a.txt");
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+        write(&p.master, "a.txt", "a changed", 1);
+        let report = p.sync();
+        assert!(report.clean(), "{report:?}");
+        assert_eq!(read(&p.device, "a.txt").as_deref(), Some("a changed"));
+        let kept = crate::vault::list(&p.device).unwrap();
+        assert_eq!(kept[0].files[0].rel, "a.txt");
+    }
+
+    #[test]
+    fn paths_longer_than_windows_used_to_allow() {
+        let mut p = pair();
+        let rel = format!(
+            "{}/{}/{}.txt",
+            "a".repeat(100),
+            "b".repeat(100),
+            "c".repeat(100)
+        );
+        write(&p.master, &rel, "deep", 9);
+        let report = p.sync();
+        assert!(report.clean(), "{report:?}");
+        assert_eq!(read(&p.device, &rel).as_deref(), Some("deep"));
+        write(&p.device, &rel, "deeper", 1);
+        assert!(p.sync().clean());
+        assert_eq!(read(&p.master, &rel).as_deref(), Some("deeper"));
+        assert_eq!(crate::vault::list(&p.master).unwrap()[0].files[0].rel, rel);
+    }
+
+    /// A file another program holds open without sharing can't be replaced:
+    /// it fails, stays as it was, and no temporary file is left.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_in_use_stays_as_it_was() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut p = pair();
+        write(&p.master, "a.txt", "a", 9);
+        p.sync();
+        write(&p.master, "a.txt", "a changed", 1);
+        let file = p.device.join("a.txt");
+        let lock = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let report = p.sync();
+        drop(lock);
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert_eq!(read(&p.device, "a.txt").as_deref(), Some("a"));
+        let names: Vec<String> = fs::read_dir(&p.device)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| !n.ends_with(crate::TMP_SUFFIX)),
+            "{names:?}"
+        );
+        // Once it's closed, the next run catches up.
+        assert!(p.sync().clean());
+        assert_eq!(read(&p.device, "a.txt").as_deref(), Some("a changed"));
+    }
+
+    /// xorshift64*: random enough, reproducible from the seed, no dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn chance(&mut self, percent: usize) -> bool {
+            self.below(100) < percent
+        }
+
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
+            (!items.is_empty()).then(|| &items[self.below(items.len())])
+        }
+    }
+
+    /// The files and folders below `root` (relative, `/`), without the
+    /// safety copies.
+    fn listing(root: &Path) -> (Vec<String>, Vec<String>) {
+        let tree = scan::scan(root, &Filter::default(), &Progress::default()).unwrap();
+        let (dirs, files): (Vec<&Entry>, Vec<&Entry>) = tree.entries.iter().partition(|e| e.is_dir);
+        (
+            dirs.into_iter().map(|e| e.rel.clone()).collect(),
+            files.into_iter().map(|e| e.rel.clone()).collect(),
+        )
+    }
+
+    /// Every version of a file anywhere below `root`, safety copies
+    /// included.
+    fn versions(root: &Path, found: &mut BTreeSet<String>) {
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                versions(&entry.path(), found);
+            } else if let Ok(text) = fs::read_to_string(entry.path())
+                && text.starts_with('v')
+            {
+                found.insert(text);
+            }
+        }
+    }
+
+    /// One random change to one side, as a user makes them: new files,
+    /// edits, deletions of files and folders, a file where the other side
+    /// has a folder.
+    fn random_change(rng: &mut Rng, root: &Path, version: &mut u64) {
+        const DIRS: [&str; 3] = ["d", "e", "d/f"];
+        const NAMES: [&str; 4] = ["a.txt", "b.txt", "c.txt", "e"];
+        let (dirs, files) = listing(root);
+        let mut write_version = |rel: &str, rng: &mut Rng| {
+            let path = join_rel(root, rel);
+            // A file can't go below a file or over a folder.
+            if path.ancestors().skip(1).any(|a| a.is_file()) || path.is_dir() {
+                return;
+            }
+            *version += 1;
+            let content = format!("v{version}:{}", "x".repeat(rng.below(4)));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+            // Every version later than the one before, as on a real disk.
+            let time = SystemTime::now() - Duration::from_secs(100_000)
+                + Duration::from_secs(*version * 10);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        match rng.below(10) {
+            0..=3 => {
+                let name = rng.pick(&NAMES).unwrap();
+                let rel = match rng.below(3) {
+                    0 => name.to_string(),
+                    _ => format!("{}/{name}", rng.pick(&DIRS).unwrap()),
+                };
+                write_version(&rel, rng);
+            }
+            4..=6 => {
+                if let Some(rel) = rng.pick(&files).cloned() {
+                    write_version(&rel, rng);
+                }
+            }
+            7 | 8 => {
+                if let Some(rel) = rng.pick(&files) {
+                    fs::remove_file(join_rel(root, rel)).unwrap();
+                }
+            }
+            _ => {
+                if let Some(rel) = rng.pick(&dirs) {
+                    fs::remove_dir_all(join_rel(root, rel)).unwrap();
+                }
+            }
+        }
+    }
+
+    /// Whatever the two sides do, whatever mode, policy and state, and
+    /// whatever the user turns around in the plan: no version of a file
+    /// that existed before a run is gone after it. It's on one of the
+    /// sides or in their safety copies.
+    #[test]
+    fn no_run_ever_loses_a_version_of_a_file() {
+        let mut runs = 0;
+        for seed in 1..=60u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut p = pair();
+            let mut version = 0;
+            let mut states: Vec<State> = Vec::new();
+            for round in 0..20 {
+                for root in [p.master.clone(), p.device.clone()] {
+                    for _ in 0..rng.below(5) {
+                        random_change(&mut rng, &root, &mut version);
+                    }
+                }
+                p.options.mode = match rng.below(10) {
+                    0 | 1 => Mode::Mirror,
+                    2 | 3 => Mode::Collect,
+                    _ => Mode::TwoWay,
+                };
+                p.options.conflicts = match rng.below(3) {
+                    0 => ConflictPolicy::Ask,
+                    1 => ConflictPolicy::MasterWins,
+                    _ => ConflictPolicy::NewerWins,
+                };
+                // The state as it was last time, lost, or an old one.
+                let mut state = match rng.below(10) {
+                    0 => State::new("m", &p.device),
+                    1 => rng
+                        .pick(&states)
+                        .cloned()
+                        .unwrap_or_else(|| p.state.clone()),
+                    _ => p.state.clone(),
+                };
+                let mut plan = compare(
+                    &p.master,
+                    &p.device,
+                    Some(&state),
+                    &p.options,
+                    &Progress::default(),
+                )
+                .unwrap();
+                if rng.chance(30) {
+                    plan.resolve_conflicts(if rng.chance(50) {
+                        Side::Master
+                    } else {
+                        Side::Device
+                    });
+                }
+                // The user turns lines around or leaves them out.
+                for item in plan.items.iter_mut() {
+                    if item.can_change() && rng.chance(10) {
+                        item.action = match rng.below(3) {
+                            0 => Action::Nothing,
+                            1 => Action::ToDevice,
+                            _ => Action::ToMaster,
+                        };
+                    }
+                }
+                // Something changes between the comparison and the run.
+                if rng.chance(20) {
+                    let root = if rng.chance(50) { &p.master } else { &p.device };
+                    random_change(&mut rng, &root.clone(), &mut version);
+                }
+
+                let mut before = BTreeSet::new();
+                versions(&p.master, &mut before);
+                versions(&p.device, &mut before);
+                execute(
+                    &plan,
+                    &mut state,
+                    &ExecOptions::default(),
+                    &Progress::default(),
+                )
+                .unwrap_or_else(|e| panic!("seed {seed}, round {round}: {e:#}"));
+                let mut after = BTreeSet::new();
+                versions(&p.master, &mut after);
+                versions(&p.device, &mut after);
+                let lost: Vec<&String> = before.difference(&after).collect();
+                assert!(lost.is_empty(), "seed {seed}, round {round}: lost {lost:?}");
+
+                states.push(p.state.clone());
+                p.state = state;
+                runs += 1;
+            }
+        }
+        assert_eq!(runs, 60 * 20);
     }
 }
